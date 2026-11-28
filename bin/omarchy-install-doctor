@@ -1,0 +1,697 @@
+#!/bin/bash
+
+# omarchy:summary=Check that installed apps are installed and registered the way Omarchy expects, with the exact fix for anything that isn't
+# omarchy:args=[--fix] [--json] [--offline]
+# omarchy:examples=omarchy-install-doctor | omarchy-install-doctor --fix | omarchy-install-doctor --json --offline
+
+# Read-only unless --fix is given, and --fix asks before every change.
+#
+# Checks:
+#   1. Install menu entries whose package is missing, but a different installed
+#      package provides or conflicts with the same thing (menu shows "not
+#      installed", and installing from it fails with a pacman conflict).
+#   2. Pacman repos other than [omarchy], [core], [extra] and [multilib].
+#   3. Apps marked as dependencies that nothing requires. omarchy update removes
+#      orphans without asking (omarchy-update-orphan-pkgs -y).
+#   4. Software installed outside pacman, which omarchy update won't update.
+#   5. Explicitly installed packages Omarchy doesn't know about (informational).
+
+set -o pipefail
+export LC_ALL=C
+
+OMARCHY_PATH=${OMARCHY_PATH:-$HOME/.local/share/omarchy}
+PACMAN_CONF=${INSTALL_DOCTOR_PACMAN_CONF:-/etc/pacman.conf}
+MENU_DEFAULT=${INSTALL_DOCTOR_MENU_DEFAULT:-$OMARCHY_PATH/default/omarchy/omarchy-menu.jsonc}
+MENU_USER=${INSTALL_DOCTOR_MENU_USER:-$HOME/.config/omarchy/extensions/omarchy-menu.jsonc}
+STANDARD_REPOS=" omarchy core extra multilib "
+SELF=$(readlink -f -- "${BASH_SOURCE[0]}")
+
+usage() {
+  cat <<EOF
+Usage: omarchy-install-doctor [--fix] [--json] [--offline]
+
+Checks whether installed programs are installed and registered the way
+Omarchy expects, and prints the exact fix command for each problem.
+
+  --fix      After the report, offer each fix and ask before applying it
+  --json     Print the findings as JSON (used by the bar widget)
+  --offline  Skip AUR lookups (the only network access the doctor makes)
+  -h, --help Show this help
+EOF
+}
+
+MODE=report
+OFFLINE=0
+while (( $# )); do
+  case $1 in
+    --fix) MODE=fix ;;
+    --json) MODE=json ;;
+    --offline) OFFLINE=1 ;;
+    -h | --help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+for tool in pacman pacman-conf jq awk; do
+  if ! command -v "$tool" >/dev/null; then
+    echo "omarchy-install-doctor needs $tool, which isn't installed." >&2
+    exit 1
+  fi
+done
+
+if [[ ! -f $MENU_DEFAULT ]]; then
+  echo "Can't find Omarchy's menu at $MENU_DEFAULT. Is OMARCHY_PATH set correctly?" >&2
+  exit 1
+fi
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+# ---------------------------------------------------------------------------
+# Findings
+# ---------------------------------------------------------------------------
+
+F_SEV=() F_CHECK=() F_TITLE=() F_DETAIL=() F_FIX=() F_HINT=()
+
+# add_finding <error|warning|info> <check> <title> <detail lines> <fix commands> <hint lines>
+# Details, fixes and hints are newline-separated. Fixes are commands that --fix
+# may run; hints are suggestions that are only printed.
+add_finding() {
+  F_SEV+=("$1") F_CHECK+=("$2") F_TITLE+=("$3") F_DETAIL+=("$4") F_FIX+=("$5") F_HINT+=("$6")
+}
+
+declare -A FLAGGED # packages already reported, so check 5 doesn't repeat them
+
+# ---------------------------------------------------------------------------
+# Menu: read the Install menu from Omarchy's JSONC definition plus user extensions
+# ---------------------------------------------------------------------------
+
+# Strip // and /* */ comments and trailing commas outside strings.
+strip_jsonc() {
+  awk '
+  {
+    line = $0; n = length(line); out = ""; i = 1
+    while (i <= n) {
+      c = substr(line, i, 1)
+      if (inblock) { if (c == "*" && substr(line, i + 1, 1) == "/") { inblock = 0; i += 2 } else i++; continue }
+      if (instr) {
+        out = out c
+        if (c == "\\") { out = out substr(line, i + 1, 1); i += 2; continue }
+        if (c == "\"") instr = 0
+        i++; continue
+      }
+      if (c == "/" && substr(line, i + 1, 1) == "/") break
+      if (c == "/" && substr(line, i + 1, 1) == "*") { inblock = 1; i += 2; continue }
+      if (c == " " || c == "\t" || c == "\r") { out = out c; i++; continue }
+      if (pending) { if (c != "}" && c != "]") out = out ","; pending = 0 }
+      if (c == ",") { pending = 1; i++; continue }
+      if (c == "\"") instr = 1
+      out = out c; i++
+    }
+    print out
+  }
+  END { if (pending) print "," }' "$1"
+}
+
+strip_jsonc "$MENU_DEFAULT" >"$TMP/menu-default.json"
+if ! jq -e 'type == "object"' "$TMP/menu-default.json" >/dev/null 2>&1; then
+  echo "Couldn't parse $MENU_DEFAULT." >&2
+  exit 1
+fi
+
+echo '{}' >"$TMP/menu-user.json"
+if [[ -f $MENU_USER ]]; then
+  strip_jsonc "$MENU_USER" >"$TMP/menu-user.raw"
+  if jq -e 'type == "object"' "$TMP/menu-user.raw" >/dev/null 2>&1; then
+    cp "$TMP/menu-user.raw" "$TMP/menu-user.json"
+  else
+    echo "Warning: couldn't parse $MENU_USER; using Omarchy's menu only." >&2
+  fi
+fi
+
+# Same merge the shell does: reusing an id overrides fields, keeping the rest.
+jq -s '.[0] * .[1]' "$TMP/menu-default.json" "$TMP/menu-user.json" >"$TMP/menu.json"
+
+# One record per Install entry that has a "disabled" (already installed) test:
+# id, breadcrumb path, action, disabled expression. Unit separators, since
+# actions contain tabs, quotes and spaces.
+jq -r '
+  . as $m
+  | to_entries[]
+  | select(.key | startswith("install."))
+  | select(.value.disabled | type == "string")
+  | (.key | split(".")) as $p
+  | [ .key,
+      ([range(1; ($p | length) + 1) as $i | ($m[$p[:$i] | join(".")].label // $p[$i - 1])] | join(" > ")),
+      (.value.action // ""),
+      .value.disabled ]
+  | join("\u001f")
+' "$TMP/menu.json" >"$TMP/menu-entries"
+
+# Package names from the `omarchy-pkg-present a b` parts of a disabled test.
+pkgs_from_disabled() {
+  local seg words w
+  while IFS= read -r seg; do
+    seg=${seg#"${seg%%[![:space:]]*}"}
+    [[ $seg == omarchy-pkg-present\ * ]] || continue
+    read -ra words <<<"${seg#omarchy-pkg-present }"
+    for w in "${words[@]}"; do
+      w=${w//[\'\"]/}
+      [[ $w =~ ^[a-z0-9@._+-]+$ ]] && echo "$w"
+    done
+  done < <(sed -E 's/\|\||&&|;/\n/g' <<<"$1")
+}
+
+MENU_IDS=() MENU_PATHS=() MENU_ACTIONS=() MENU_PKGS=()
+declare -A MENU_PKG_SET
+while IFS=$'\x1f' read -r id path action disabled; do
+  mapfile -t pkgs < <(pkgs_from_disabled "$disabled")
+  (( ${#pkgs[@]} )) || continue
+  MENU_IDS+=("$id") MENU_PATHS+=("$path") MENU_ACTIONS+=("$action") MENU_PKGS+=("${pkgs[*]}")
+  for p in "${pkgs[@]}"; do MENU_PKG_SET[$p]=1; done
+done <"$TMP/menu-entries"
+
+# The command a menu action runs, without the floating-terminal wrapper, so
+# --fix can run it in the terminal it's already in.
+inline_action() {
+  local a=$1
+  a=${a#omarchy-launch-floating-terminal-with-presentation }
+  a=${a#xdg-terminal-exec --app-id=org.omarchy.terminal }
+  if [[ $a == \'*\' ]]; then
+    a=${a#\'}
+    a=${a%\'}
+  fi
+  echo "$a"
+}
+
+# ---------------------------------------------------------------------------
+# Package metadata
+# ---------------------------------------------------------------------------
+
+# Turn `pacman -Qi` / `-Si` output into "pkg<TAB>field<TAB>value" rows, where
+# field is name, repo, provides or conflicts. Version constraints are dropped.
+parse_pkg_info() {
+  awk '
+  function emit(field, v,   n, a, k, nm) {
+    if (v == "None") return
+    n = split(v, a, /[ \t]+/)
+    for (k = 1; k <= n; k++) {
+      nm = a[k]; sub(/[<>=:].*/, "", nm)
+      if (nm != "") print name "\t" field "\t" nm
+    }
+  }
+  function flush() { if (cur != "" && name != "") emit(cur, val); cur = ""; val = "" }
+  /^[A-Za-z]/ {
+    flush()
+    key = $0; sub(/[ \t]*:.*/, "", key)
+    v = $0; sub(/^[^:]*:[ \t]*/, "", v)
+    if (key == "Repository") repo = v
+    else if (key == "Name") { name = v; print name "\tname\t" name; if (repo != "") print name "\trepo\t" repo; repo = "" }
+    else if (key == "Provides") { cur = "provides"; val = v }
+    else if (key == "Conflicts With") { cur = "conflicts"; val = v }
+    next
+  }
+  /^[ \t]/ { if (cur != "") val = val " " $0; next }
+  /^$/ { flush() }
+  END { flush() }'
+}
+
+declare -A INSTALLED     # pkg -> 1
+declare -A I_NAMES       # pkg -> " pkg provides... "
+declare -A I_CONF        # pkg -> " conflicts... "
+declare -A PROVIDERS     # name -> " pkgs that are or provide it "
+declare -A CONFLICTERS   # name -> " pkgs that conflict with it "
+
+pacman -Qi 2>/dev/null | parse_pkg_info >"$TMP/installed.tsv"
+while IFS=$'\t' read -r pkg field value; do
+  case $field in
+    name) INSTALLED[$pkg]=1; I_NAMES[$pkg]+=" $value "; PROVIDERS[$value]+=" $pkg " ;;
+    provides) I_NAMES[$pkg]+=" $value "; PROVIDERS[$value]+=" $pkg " ;;
+    conflicts) I_CONF[$pkg]+=" $value "; CONFLICTERS[$value]+=" $pkg " ;;
+  esac
+done <"$TMP/installed.tsv"
+
+declare -A FOREIGN
+while read -r pkg; do [[ -n $pkg ]] && FOREIGN[$pkg]=1; done < <(pacman -Qmq 2>/dev/null)
+
+# ---------------------------------------------------------------------------
+# Repos (needed by check 1 to explain where a package came from)
+# ---------------------------------------------------------------------------
+
+mapfile -t REPOS < <(pacman-conf --config "$PACMAN_CONF" --repo-list 2>/dev/null)
+
+# Files pacman.conf includes, with globs expanded.
+mapfile -t INCLUDE_LINES < <(sed -nE 's/^[[:space:]]*Include[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$PACMAN_CONF")
+INCLUDED_FILES=()
+for pattern in "${INCLUDE_LINES[@]}"; do
+  for f in $pattern; do [[ -f $f ]] && INCLUDED_FILES+=("$f"); done
+done
+
+declare -A REPO_FILE      # repo -> file that defines its [section]
+declare -A REPO_LITERAL   # repo -> 1 when pacman.conf has an Include line naming that file exactly
+declare -A REPO_PKGS      # repo -> installed packages found in its sync db
+declare -A PKG_REPO       # pkg -> non-standard repo it's available from
+EXTRA_REPOS=()
+
+for repo in "${REPOS[@]}"; do
+  [[ $STANDARD_REPOS == *" $repo "* ]] && continue
+  EXTRA_REPOS+=("$repo")
+  repo_re=$(sed 's/[][\.*^$/]/\\&/g' <<<"$repo")
+  for f in "$PACMAN_CONF" "${INCLUDED_FILES[@]}"; do
+    if grep -qE "^[[:space:]]*\[$repo_re\][[:space:]]*$" "$f" 2>/dev/null; then
+      REPO_FILE[$repo]=$f
+      break
+    fi
+  done
+  for line in "${INCLUDE_LINES[@]}"; do
+    [[ $line == "${REPO_FILE[$repo]}" ]] && REPO_LITERAL[$repo]=1
+  done
+  while read -r pkg; do
+    REPO_PKGS[$repo]+="$pkg "
+    PKG_REPO[$pkg]=$repo
+  done < <(pacman --config "$PACMAN_CONF" -Sl "$repo" 2>/dev/null | awk '$4 ~ /^\[installed/ { print $2 }')
+done
+
+# Commands that stop pacman from using a repo. Newline-separated.
+repo_removal_fix() {
+  local repo=$1 file=${REPO_FILE[$1]} file_re
+  if [[ -z $file ]]; then
+    echo "sudoedit $PACMAN_CONF  # delete the [$repo] section"
+  elif [[ $file == "$PACMAN_CONF" ]]; then
+    echo "sudoedit $PACMAN_CONF  # delete the [$repo] section and its Server/Include lines"
+  else
+    echo "sudo rm $file"
+    if [[ -n ${REPO_LITERAL[$repo]} ]]; then
+      file_re=$(sed 's/[][\.*^$|]/\\&/g' <<<"$file")
+      echo "sudo cp -a $PACMAN_CONF $PACMAN_CONF.install-doctor.bak && sudo sed -i '\\|^[[:space:]]*Include[[:space:]]*=[[:space:]]*$file_re[[:space:]]*\$|d' $PACMAN_CONF"
+    fi
+  fi
+  echo "sudo pacman -Sy"
+}
+
+# ---------------------------------------------------------------------------
+# Check 1: menu name mismatches
+# ---------------------------------------------------------------------------
+
+declare -A MISSING_SET
+for pkgs in "${MENU_PKGS[@]}"; do
+  for p in $pkgs; do [[ -z ${INSTALLED[$p]} ]] && MISSING_SET[$p]=1; done
+done
+
+declare -A S_NAMES S_CONF S_REPO
+if (( ${#MISSING_SET[@]} )); then
+  pacman --config "$PACMAN_CONF" -Si "${!MISSING_SET[@]}" 2>"$TMP/si.err" | parse_pkg_info >"$TMP/sync.tsv"
+  mapfile -t not_found < <(sed -nE "s/^error: package '([^']+)' was not found.*/\1/p" "$TMP/si.err")
+  if (( ${#not_found[@]} && ! OFFLINE )) && has yay; then
+    timeout 20 yay -Si --aur "${not_found[@]}" 2>/dev/null | parse_pkg_info >>"$TMP/sync.tsv"
+  fi
+  while IFS=$'\t' read -r pkg field value; do
+    case $field in
+      name | provides) S_NAMES[$pkg]+=" $value " ;;
+      conflicts) S_CONF[$pkg]+=" $value " ;;
+      repo) S_REPO[$pkg]=$value ;;
+    esac
+  done <"$TMP/sync.tsv"
+fi
+
+# Prints "X<TAB>conflict(0|1)<TAB>shared names" for each installed package that
+# stands in for the missing menu package $1.
+stand_ins() {
+  local p=$1 names conf n x
+  names=${S_NAMES[$p]:-" $p "}
+  conf=${S_CONF[$p]}
+  declare -A seen_conflict seen_shared
+  # Without a conflict, only providing the menu's exact package name counts:
+  # sharing some virtual provide (vim and neovim both provide
+  # vim-plugin-runtime) doesn't make two packages the same app.
+  for x in ${PROVIDERS[$p]}; do seen_shared[$x]+="$p "; done
+  for n in $names; do
+    for x in ${CONFLICTERS[$n]}; do seen_shared[$x]+="$n "; seen_conflict[$x]=1; done
+  done
+  for n in $conf; do
+    for x in ${PROVIDERS[$n]}; do seen_shared[$x]+="$n "; seen_conflict[$x]=1; done
+  done
+  for x in "${!seen_shared[@]}"; do
+    [[ $x == "$p" ]] && continue
+    # Another menu entry's package (Brave vs Brave Origin) isn't a stand-in.
+    [[ -n ${MENU_PKG_SET[$x]} ]] && continue
+    local shared
+    shared=$(tr ' ' '\n' <<<"${seen_shared[$x]}" | awk 'NF && !s[$0]++' | paste -sd, | sed 's/,/, /g')
+    printf '%s\t%s\t%s\n' "$x" "${seen_conflict[$x]:-0}" "$shared"
+  done
+}
+
+for i in "${!MENU_IDS[@]}"; do
+  label=${MENU_PATHS[$i]##* > }
+  for p in ${MENU_PKGS[$i]}; do
+    [[ -n ${INSTALLED[$p]} ]] && continue
+    while IFS=$'\t' read -r x conflict shared; do
+      [[ -n $x ]] || continue
+      FLAGGED[$x]=1
+      detail="Menu entry: ${MENU_PATHS[$i]}"$'\n'"The menu will show $label as not installed."
+      if (( conflict )); then
+        severity=error
+        detail+=$'\n'"Both packages provide/conflict '$shared', so installing from the menu fails with a pacman conflict."
+      else
+        severity=warning
+        detail+=$'\n'"$x provides '$shared', but the menu only checks for $p."
+      fi
+
+      fix="sudo pacman -R $x"
+      repo=${PKG_REPO[$x]}
+      if [[ -n $repo ]]; then
+        detail+=$'\n'"$x comes from the third-party [$repo] repo${REPO_FILE[$repo]:+ (${REPO_FILE[$repo]})}, which will keep offering it."
+        fix+=$'\n'"$(repo_removal_fix "$repo")"
+      elif [[ -n ${FOREIGN[$x]} ]]; then
+        detail+=$'\n'"$x isn't in any configured repo (installed from the AUR, a vendor script or a local build)."
+      fi
+      [[ -n ${S_REPO[$p]} ]] && detail+=$'\n'"Omarchy installs $p from [${S_REPO[$p]}]."
+
+      if [[ -n ${MENU_ACTIONS[$i]} ]]; then
+        fix+=$'\n'"$(inline_action "${MENU_ACTIONS[$i]}")  # reinstall, same as ${MENU_PATHS[$i]}"
+      fi
+
+      add_finding "$severity" "menu-mismatch" \
+        "$label: installed as $x, but Omarchy's menu expects $p" \
+        "$detail" "$fix" ""
+    done < <(stand_ins "$p")
+  done
+done
+
+# ---------------------------------------------------------------------------
+# Check 2: repos that aren't Omarchy's
+# ---------------------------------------------------------------------------
+
+for repo in "${EXTRA_REPOS[@]}"; do
+  file=${REPO_FILE[$repo]:-$PACMAN_CONF}
+  pkgs=${REPO_PKGS[$repo]% }
+  if [[ $file == "$PACMAN_CONF" ]]; then
+    detail="Defined in $PACMAN_CONF."
+  else
+    detail="Defined in $file, included from $PACMAN_CONF."
+  fi
+  if [[ -n $pkgs ]]; then
+    detail+=$'\n'"Installed packages from it: ${pkgs// /, }"
+    detail+=$'\n'"Packages from it bypass Omarchy's tested package set, and removing the repo stops their updates; replace them first."
+  else
+    detail+=$'\n'"No installed packages come from it, so it's safe to remove."
+  fi
+  add_finding warning "third-party-repo" \
+    "Third-party pacman repo [$repo]" \
+    "$detail" "$(repo_removal_fix "$repo")" ""
+done
+
+# ---------------------------------------------------------------------------
+# Check 3: apps marked as dependencies that nothing requires
+# ---------------------------------------------------------------------------
+
+mapfile -t ORPHANS < <(pacman -Qdtq 2>/dev/null)
+if (( ${#ORPHANS[@]} )); then
+  declare -A ORPHAN_WHY
+  while read -r pkg path; do
+    if [[ $path =~ ^/usr/share/applications/[^/]+\.desktop$ ]]; then
+      ORPHAN_WHY[$pkg]="it has a desktop entry (${path##*/})"
+    elif [[ $path =~ ^/usr/bin/[^/]+$ && -z ${ORPHAN_WHY[$pkg]} ]]; then
+      ORPHAN_WHY[$pkg]="it installs a program (${path})"
+    fi
+  done < <(pacman -Ql "${ORPHANS[@]}" 2>/dev/null)
+
+  for pkg in "${ORPHANS[@]}"; do
+    [[ -n ${ORPHAN_WHY[$pkg]} ]] || continue
+    FLAGGED[$pkg]=1
+    add_finding error "orphaned-app" \
+      "$pkg is marked as a dependency, but nothing requires it" \
+      "It's a real app: ${ORPHAN_WHY[$pkg]}."$'\n'"omarchy update removes orphans without asking (omarchy-update-orphan-pkgs -y), so the next update will uninstall it." \
+      "sudo pacman -D --asexplicit $pkg" ""
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# Check 4: installs outside pacman
+# ---------------------------------------------------------------------------
+
+owned() { pacman -Qo -- "$1" >/dev/null 2>&1; }
+
+if has flatpak; then
+  mapfile -t flatpaks < <(flatpak list --app --columns=name,application,installation 2>/dev/null | awk -F'\t' 'NF { print $1 " (" $2 ", " $3 ")" }')
+  if (( ${#flatpaks[@]} )); then
+    add_finding info "outside-pacman" "Flatpak apps" \
+      "$(printf '%s\n' "${flatpaks[@]}")"$'\n'"omarchy update doesn't update Flatpaks." \
+      "" "flatpak update"
+  fi
+fi
+
+appimages=()
+while IFS= read -r f; do appimages+=("${f/#$HOME/\~}"); done < <(
+  find "$HOME/Applications" "$HOME/Downloads" "$HOME/.local/bin" "$HOME/opt" /opt -maxdepth 3 -type f -iname '*.appimage' 2>/dev/null
+  find "$HOME/.local/share" -maxdepth 3 \( -path "$HOME/.local/share/flatpak" -o -path "$HOME/.local/share/mise" -o -path "$HOME/.local/share/Steam" -o -path "$HOME/.local/share/Trash" \) -prune -o -type f -iname '*.appimage' -print 2>/dev/null
+)
+if (( ${#appimages[@]} )); then
+  add_finding info "outside-pacman" "AppImages" \
+    "$(printf '%s\n' "${appimages[@]}")"$'\n'"AppImages update themselves or not at all; omarchy update doesn't touch them." "" ""
+fi
+
+unowned=()
+for f in /opt/* /usr/local/bin/*; do
+  [[ -e $f ]] || continue
+  owned "$f" || unowned+=("$f")
+done
+for f in "$HOME"/.local/bin/*; do
+  [[ -e $f || -L $f ]] || continue
+  target=$(readlink -f -- "$f")
+  [[ $target == "$SELF" ]] && continue
+  # A link into a package (e.g. a vendor CLI in /opt) is still pacman's to update.
+  [[ $target != "$HOME"/* ]] && owned "$target" && continue
+  unowned+=("${f/#$HOME/\~}")
+done
+if (( ${#unowned[@]} )); then
+  add_finding info "outside-pacman" "Files no package owns in /opt, /usr/local/bin and ~/.local/bin" \
+    "$(printf '%s\n' "${unowned[@]}")"$'\n'"omarchy update won't update these." "" ""
+fi
+
+if has npm; then
+  mapfile -t npm_globals < <(npm ls -g --depth=0 --parseable 2>/dev/null | tail -n +2 | sed 's|.*/node_modules/||' | grep -vxE 'npm|corepack')
+  if (( ${#npm_globals[@]} )); then
+    add_finding info "outside-pacman" "Global npm packages" \
+      "$(printf '%s\n' "${npm_globals[@]}")"$'\n'"omarchy update upgrades mise tools, but not packages installed with npm -g; a new Node version drops them." \
+      "" "npm update -g"
+  fi
+fi
+
+if has pipx; then
+  mapfile -t pipx_apps < <(pipx list --short 2>/dev/null)
+  (( ${#pipx_apps[@]} )) && add_finding info "outside-pacman" "pipx apps" \
+    "$(printf '%s\n' "${pipx_apps[@]}")"$'\n'"omarchy update doesn't update pipx apps." "" "pipx upgrade-all"
+fi
+
+if has uv; then
+  mapfile -t uv_tools < <(uv tool list 2>/dev/null | grep -vE '^(-|No tools)')
+  (( ${#uv_tools[@]} )) && add_finding info "outside-pacman" "uv tools" \
+    "$(printf '%s\n' "${uv_tools[@]}")"$'\n'"omarchy update doesn't update uv tools." "" "uv tool upgrade --all"
+fi
+
+if has cargo; then
+  mapfile -t cargo_bins < <(cargo install --list 2>/dev/null | sed -nE 's/^([^ ].*):$/\1/p')
+  (( ${#cargo_bins[@]} )) && add_finding info "outside-pacman" "cargo installs" \
+    "$(printf '%s\n' "${cargo_bins[@]}")"$'\n'"omarchy update doesn't update cargo installs." "" "cargo install <name>  # again, to update one"
+fi
+
+# ---------------------------------------------------------------------------
+# Check 5: explicit packages Omarchy doesn't know about
+# ---------------------------------------------------------------------------
+
+declare -A KNOWN
+for p in "${!MENU_PKG_SET[@]}"; do KNOWN[$p]=1; done
+
+for f in "$OMARCHY_PATH"/install/*.packages; do
+  [[ -f $f ]] || continue
+  while read -r p _; do
+    [[ -n $p && $p != \#* ]] && KNOWN[$p]=1
+  done <"$f"
+done
+
+# Packages Omarchy's own commands and install scripts add.
+while read -r p; do KNOWN[$p]=1; done < <(
+  cat "$OMARCHY_PATH"/bin/omarchy-* "$OMARCHY_PATH"/install/*/*.sh "$OMARCHY_PATH"/install/*/*/*.sh 2>/dev/null |
+    sed -e ':a' -e '/\\$/N; s/\\\n//; ta' |
+    grep -oE '(omarchy-pkg-(aur-)?add|pacman -S[a-z]*|yay -S[a-z]*)( +[^ ;&|#)"]+)+' |
+    tr ' ' '\n' | grep -E '^[a-z0-9@][a-z0-9@._+-]*$' | grep -vE '^(omarchy-pkg-(aur-)?add|pacman|yay|sudo)$'
+)
+
+# The Arch base system the Omarchy installer lays down before its own lists:
+# the base metapackage and what it pulls in, plus the bootloader, microcode,
+# kernel and editor pieces the installer adds.
+for p in base linux linux-firmware linux-headers amd-ucode intel-ucode efibootmgr mkinitcpio sudo nano; do KNOWN[$p]=1; done
+while read -r p; do [[ -n $p ]] && KNOWN[$p]=1; done < <(pacman -Qi base 2>/dev/null | sed -nE 's/^Depends On *: *//p' | tr ' ' '\n' | sed 's/[<>=].*//' | grep -v '^None$')
+
+# Everything in the [omarchy] repo is Omarchy's.
+while read -r p; do KNOWN[$p]=1; done < <(pacman --config "$PACMAN_CONF" -Slq omarchy 2>/dev/null)
+
+extras=()
+while read -r p; do
+  [[ -n $p && -z ${KNOWN[$p]} && -z ${FLAGGED[$p]} ]] && extras+=("$p")
+done < <(pacman -Qqe 2>/dev/null)
+
+if (( ${#extras[@]} )); then
+  add_finding info "extras" "${#extras[@]} explicitly installed package(s) Omarchy doesn't know about" \
+    "$(printf '%s\n' "${extras[@]}" | paste -sd' ' | fold -s -w 76)"$'\n'"Not a problem; listed so you know what's yours to maintain." "" ""
+fi
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+count() { local n=0 s; for s in "${F_SEV[@]}"; do [[ $s == "$1" ]] && ((n++)); done; echo "$n"; }
+ERRORS=$(count error)
+WARNINGS=$(count warning)
+INFOS=$(count info)
+
+if [[ $MODE == json ]]; then
+  {
+    for i in "${!F_SEV[@]}"; do
+      jq -n --arg severity "${F_SEV[$i]}" --arg check "${F_CHECK[$i]}" --arg title "${F_TITLE[$i]}" \
+        --arg detail "${F_DETAIL[$i]}" --arg fix "${F_FIX[$i]}" --arg hint "${F_HINT[$i]}" \
+        '{severity: $severity, check: $check, title: $title,
+          detail: ($detail | split("\n") | map(select(. != ""))),
+          fix: ($fix | split("\n") | map(select(. != ""))),
+          hint: ($hint | split("\n") | map(select(. != "")))}'
+    done
+  } | jq -s --argjson errors "$ERRORS" --argjson warnings "$WARNINGS" --argjson info "$INFOS" \
+    '{errors: $errors, warnings: $warnings, info: $info, findings: .}'
+  exit 0
+fi
+
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+  RED=$'\e[31m' YELLOW=$'\e[33m' BLUE=$'\e[34m' GREEN=$'\e[32m' BOLD=$'\e[1m' DIM=$'\e[2m' RESET=$'\e[0m'
+else
+  RED='' YELLOW='' BLUE='' GREEN='' BOLD='' DIM='' RESET=''
+fi
+
+section() {
+  local color=$1 text=$2
+  echo
+  if [[ -t 1 ]] && has gum; then
+    gum style --bold --foreground "$3" "$text"
+  else
+    echo "${BOLD}${color}${text}${RESET}"
+  fi
+}
+
+print_finding() {
+  local i=$1 mark color line
+  case ${F_SEV[$i]} in
+    error) mark="✗" color=$RED ;;
+    warning) mark="!" color=$YELLOW ;;
+    *) mark="•" color=$BLUE ;;
+  esac
+  echo
+  echo "  ${color}${mark}${RESET} ${BOLD}${F_TITLE[$i]}${RESET}"
+  while IFS= read -r line; do [[ -n $line ]] && echo "    $line"; done <<<"${F_DETAIL[$i]}"
+  if [[ -n ${F_FIX[$i]} ]]; then
+    echo "    ${BOLD}Fix:${RESET}"
+    while IFS= read -r line; do [[ -n $line ]] && echo "      ${DIM}\$${RESET} $line"; done <<<"${F_FIX[$i]}"
+  fi
+  if [[ -n ${F_HINT[$i]} ]]; then
+    while IFS= read -r line; do [[ -n $line ]] && echo "    ${DIM}To update:${RESET} $line"; done <<<"${F_HINT[$i]}"
+  fi
+}
+
+print_group() {
+  local sev=$1 heading=$2 color=$3 gumcolor=$4 n=$5 i
+  (( n )) || return 0
+  section "$color" "$heading ($n)" "$gumcolor"
+  for i in "${!F_SEV[@]}"; do
+    [[ ${F_SEV[$i]} == "$sev" ]] && print_finding "$i"
+  done
+}
+
+if [[ -t 1 ]] && has gum; then
+  gum style --bold --border rounded --padding "0 2" "Omarchy Install Doctor"
+else
+  echo "${BOLD}Omarchy Install Doctor${RESET}"
+fi
+
+print_group error "Errors" "$RED" 1 "$ERRORS"
+print_group warning "Warnings" "$YELLOW" 3 "$WARNINGS"
+print_group info "Info" "$BLUE" 4 "$INFOS"
+
+echo
+if (( ERRORS + WARNINGS == 0 )); then
+  echo "${GREEN}${BOLD}✓ All good.${RESET} Everything is installed and registered the way Omarchy expects."
+else
+  echo "${BOLD}$ERRORS error(s), $WARNINGS warning(s).${RESET}"
+  [[ $MODE == report ]] && echo "Run ${BOLD}omarchy-install-doctor --fix${RESET} to go through the fixes one at a time; it asks before each one."
+fi
+
+[[ $MODE == fix ]] || exit 0
+
+# ---------------------------------------------------------------------------
+# --fix: offer each fix, errors first, asking before every one
+# ---------------------------------------------------------------------------
+
+(( ERRORS + WARNINGS )) || exit 0
+
+if [[ ! -t 0 || ! -t 1 ]]; then
+  echo "--fix needs a terminal to ask before each change." >&2
+  exit 1
+fi
+
+confirm() {
+  if has gum; then
+    gum confirm --default=false "$1"
+  else
+    local reply
+    read -rp "$1 [y/N] " reply
+    [[ $reply == [yY]* ]]
+  fi
+}
+
+declare -A DONE
+applied=0
+for sev in error warning; do
+  for i in "${!F_SEV[@]}"; do
+    [[ ${F_SEV[$i]} == "$sev" && -n ${F_FIX[$i]} ]] || continue
+
+    pending=()
+    while IFS= read -r cmd; do
+      [[ -n $cmd && -z ${DONE[$cmd]} ]] && pending+=("$cmd")
+    done <<<"${F_FIX[$i]}"
+
+    echo
+    echo "${BOLD}${F_TITLE[$i]}${RESET}"
+    if (( ! ${#pending[@]} )); then
+      echo "  Already handled by an earlier fix."
+      continue
+    fi
+    for cmd in "${pending[@]}"; do echo "  ${DIM}\$${RESET} $cmd"; done
+
+    if ! confirm "Apply this fix?"; then
+      echo "  Skipped."
+      continue
+    fi
+
+    for cmd in "${pending[@]}"; do
+      echo "${DIM}\$ $cmd${RESET}"
+      if ! bash -c "$cmd"; then
+        echo "${RED}Failed:${RESET} $cmd"
+        echo "Stopping this fix; the remaining steps above were not run."
+        break
+      fi
+      DONE[$cmd]=1
+    done
+    ((applied++))
+  done
+done
+
+# Let the bar widget pick up the new state.
+omarchy-shell herremig.install-doctor refresh >/dev/null 2>&1 || true
+
+echo
+if (( applied )); then
+  echo "Done. Run ${BOLD}omarchy-install-doctor${RESET} again to confirm everything is fixed."
+else
+  echo "No changes made."
+fi

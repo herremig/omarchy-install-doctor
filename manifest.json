@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "herremig.install-doctor",
+  "name": "Install Doctor",
+  "version": "1.0.0",
+  "author": "herremig",
+  "license": "MIT",
+  "description": "Checks that installed apps are installed and registered the way Omarchy expects, and shows how to fix anything that isn't.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Install Doctor",
+    "description": "Shows install problems Omarchy's menu and updates would trip over. Click for the report, right-click to fix.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalMin": 360,
+      "hideWhenHealthy": false
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalMin",
+        "type": "integer",
+        "label": "Check interval (minutes)",
+        "min": 15,
+        "max": 1440,
+        "step": 15,
+        "defaultValue": 360
+      },
+      {
+        "key": "hideWhenHealthy",
+        "type": "boolean",
+        "label": "Hide when everything is fine",
+        "defaultValue": false
+      }
+    ]
+  }
+}
