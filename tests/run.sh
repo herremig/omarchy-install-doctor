@@ -98,10 +98,23 @@ if pacman -Q chatgpt-bin &>/dev/null && [[ -f /etc/pacman.d/openai-chatgpt.conf 
   SHIM_ORPHANS="" run >"$TMP/real.json"
   expect "ChatGPT name mismatch is an error" \
     '.findings[] | select(.check=="menu-mismatch" and .severity=="error" and (.title|test("chatgpt-bin.*openai-codex-desktop")))' "$TMP/real.json"
-  expect "ChatGPT fix: remove, delete repo file and Include line, pacman -Sy, reinstall" \
+  expect "ChatGPT fix: remove, delete repo file, back up and drop Include line, pacman -Sy, reinstall" \
     '.findings[] | select(.check=="menu-mismatch" and (.title|test("chatgpt-bin"))) | .fix as $f
      | ($f[0]=="sudo pacman -R chatgpt-bin") and ($f[1]=="sudo rm /etc/pacman.d/openai-chatgpt.conf")
-       and ($f[2]|test("sed -i .*openai-chatgpt")) and ($f[3]=="sudo pacman -Sy") and ($f[4]|startswith("omarchy-install-ai-chatgpt"))' "$TMP/real.json"
+       and ($f[2]=="sudo cp -a /etc/pacman.conf /etc/pacman.conf.install-doctor.bak")
+       and ($f[3]|test("^sudo sed -i .*openai-chatgpt.* /etc/pacman.conf$")) and ($f[4]=="sudo pacman -Sy")
+       and ($f[5]|startswith("omarchy-install-ai-chatgpt"))' "$TMP/real.json"
+
+  # The generated sed deletes exactly the Include line, on a copy.
+  sed_cmd=$(jq -r '[.findings[] | select(.check=="third-party-repo") | .fix[] | select(startswith("sudo sed"))][0]' "$TMP/real.json")
+  cp /etc/pacman.conf "$TMP/pacman-sed.conf"
+  local_cmd=$(sed "s| /etc/pacman.conf\$| $TMP/pacman-sed.conf|" <<<"${sed_cmd#sudo }")
+  if [[ $local_cmd == *"$TMP/pacman-sed.conf" ]]; then eval "$local_cmd"; fi
+  if [[ $(diff /etc/pacman.conf "$TMP/pacman-sed.conf" | grep -c '^[<>]') == 1 ]] && ! grep -q openai-chatgpt "$TMP/pacman-sed.conf"; then
+    ok "generated sed removes exactly the Include line"
+  else
+    no "generated sed removes exactly the Include line"
+  fi
   expect "[openai-chatgpt] repo is flagged with chatgpt-bin" \
     '.findings[] | select(.check=="third-party-repo" and (.title|test("openai-chatgpt")) and (.detail|join(" ")|test("chatgpt-bin")))' "$TMP/real.json"
 

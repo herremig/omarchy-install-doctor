@@ -251,7 +251,7 @@ for pattern in "${INCLUDE_LINES[@]}"; do
 done
 
 declare -A REPO_FILE      # repo -> file that defines its [section]
-declare -A REPO_LITERAL   # repo -> 1 when pacman.conf has an Include line naming that file exactly
+declare -A REPO_LITERAL   # repo -> the pacman.conf Include line naming that file exactly
 declare -A REPO_PKGS      # repo -> installed packages found in its sync db
 declare -A PKG_REPO       # pkg -> non-standard repo it's available from
 EXTRA_REPOS=()
@@ -266,9 +266,15 @@ for repo in "${REPOS[@]}"; do
       break
     fi
   done
-  for line in "${INCLUDE_LINES[@]}"; do
-    [[ $line == "${REPO_FILE[$repo]}" ]] && REPO_LITERAL[$repo]=1
-  done
+  # The exact Include line that names this file, so the fix can delete that
+  # one line and nothing else.
+  while IFS= read -r raw; do
+    value=$(sed -nE 's/^[[:space:]]*Include[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' <<<"$raw")
+    if [[ -n $value && $value == "${REPO_FILE[$repo]}" ]]; then
+      REPO_LITERAL[$repo]=$raw
+      break
+    fi
+  done <"$PACMAN_CONF"
   while read -r pkg; do
     REPO_PKGS[$repo]+="$pkg "
     PKG_REPO[$pkg]=$repo
@@ -277,16 +283,19 @@ done
 
 # Commands that stop pacman from using a repo. Newline-separated.
 repo_removal_fix() {
-  local repo=$1 file=${REPO_FILE[$1]} file_re
+  local repo=$1 file=${REPO_FILE[$1]} line=${REPO_LITERAL[$1]} line_re
   if [[ -z $file ]]; then
     echo "sudoedit $PACMAN_CONF  # delete the [$repo] section"
   elif [[ $file == "$PACMAN_CONF" ]]; then
     echo "sudoedit $PACMAN_CONF  # delete the [$repo] section and its Server/Include lines"
   else
     echo "sudo rm $file"
-    if [[ -n ${REPO_LITERAL[$repo]} ]]; then
-      file_re=$(sed 's/[][\.*^$|]/\\&/g' <<<"$file")
-      echo "sudo cp -a $PACMAN_CONF $PACMAN_CONF.install-doctor.bak && sudo sed -i '\\|^[[:space:]]*Include[[:space:]]*=[[:space:]]*$file_re[[:space:]]*\$|d' $PACMAN_CONF"
+    if [[ -n $line && $line != *"'"* ]]; then
+      line_re=$(sed 's/[][\.*^$|]/\\&/g' <<<"$line")
+      echo "sudo cp -a $PACMAN_CONF $PACMAN_CONF.install-doctor.bak"
+      echo "sudo sed -i '\\|^$line_re\$|d' $PACMAN_CONF"
+    elif [[ -n $line ]]; then
+      echo "sudoedit $PACMAN_CONF  # delete the line: $line"
     fi
   fi
   echo "sudo pacman -Sy"

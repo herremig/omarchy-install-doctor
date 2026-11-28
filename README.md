@@ -7,6 +7,8 @@ tells you the exact command to fix anything that isn't.
 It adds a stethoscope icon to the bar: red when there are errors, dimmed when
 everything is fine. Click it for the full report, right-click to fix.
 
+![Install Doctor report in a floating terminal, with the bar icon's tooltip](preview.png)
+
 ## What it checks
 
 | # | Check | Severity |

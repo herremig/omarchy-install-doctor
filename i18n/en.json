@@ -1,9 +1,10 @@
 {
   "tooltip.checking": "Install Doctor: checking…",
   "tooltip.healthy": "Install Doctor: all good",
-  "tooltip.errors": { "one": "Install Doctor: %1 error", "other": "Install Doctor: %1 errors" },
-  "tooltip.warnings": { "one": "Install Doctor: %1 warning", "other": "Install Doctor: %1 warnings" },
-  "tooltip.both": "Install Doctor: %1 errors, %2 warnings",
+  "tooltip.summary": "Install Doctor: %1",
+  "tooltip.summaryBoth": "Install Doctor: %1, %2",
+  "count.errors": { "one": "%1 error", "other": "%1 errors" },
+  "count.warnings": { "one": "%1 warning", "other": "%1 warnings" },
   "tooltip.failed": "Install Doctor: the check failed",
   "tooltip.actions": "Click for the report · right-click to fix"
 }

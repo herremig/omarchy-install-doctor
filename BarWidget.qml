@@ -92,12 +92,13 @@ BarWidget {
     dimmed: root.healthy
     tooltipText: {
       var head
+      var errorsText = strings.tn("count.errors", root.errors).arg(Commons.I18n.formatNumber(root.errors))
+      var warningsText = strings.tn("count.warnings", root.warnings).arg(Commons.I18n.formatNumber(root.warnings))
       if (root.checking && root.errors + root.warnings === 0) head = strings.t("tooltip.checking")
       else if (root.failed) head = strings.t("tooltip.failed")
-      else if (root.errors > 0 && root.warnings > 0)
-        head = strings.t("tooltip.both").arg(Commons.I18n.formatNumber(root.errors)).arg(Commons.I18n.formatNumber(root.warnings))
-      else if (root.errors > 0) head = strings.tn("tooltip.errors", root.errors).arg(Commons.I18n.formatNumber(root.errors))
-      else if (root.warnings > 0) head = strings.tn("tooltip.warnings", root.warnings).arg(Commons.I18n.formatNumber(root.warnings))
+      else if (root.errors > 0 && root.warnings > 0) head = strings.t("tooltip.summaryBoth").arg(errorsText).arg(warningsText)
+      else if (root.errors > 0) head = strings.t("tooltip.summary").arg(errorsText)
+      else if (root.warnings > 0) head = strings.t("tooltip.summary").arg(warningsText)
       else head = strings.t("tooltip.healthy")
       return head + "\n" + strings.t("tooltip.actions")
     }
