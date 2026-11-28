@@ -95,6 +95,11 @@ plan and the confirmation.
   selection. **Enter** also fixes the selection, and **Esc** closes the panel.
 - **Right-click:** opens the full report in a terminal.
 
+When nothing is wrong, the panel says so. Info items are still listed, since
+they're for your awareness, but there's nothing to fix:
+
+<img src="docs/panel-healthy.png" alt="The Install Doctor panel on a healthy system: All good, 0 errors, 0 warnings, and three info items" width="400">
+
 The widget runs `omarchy-install-doctor --json --offline` at startup, every
 6 hours, and each time the panel opens. In offline mode it only reads local
 pacman databases and makes no network requests. Settings (in the bar's widget
