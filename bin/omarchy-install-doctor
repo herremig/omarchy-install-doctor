@@ -800,21 +800,27 @@ for i in "${SELECTED[@]}"; do
   echo
   echo "$BOLD→ ${F_LABEL[$i]}$RESET"
   status=ok
-  while IFS= read -r cmd; do
+  # Read the steps into an array first: commands must take their input from
+  # the terminal, not from the list of steps, or pacman's "[Y/n]" question
+  # reads the next step as its answer and cancels.
+  mapfile -t steps <<<"${F_FIX[$i]}"
+  for cmd in "${steps[@]}"; do
     [[ -n $cmd ]] || continue
     if [[ -n ${DONE[$cmd]} ]]; then
       echo "  $DIM\$ $cmd  (done above)$RESET"
       continue
     fi
     echo "  $DIM\$ $cmd$RESET"
-    if bash -c "$cmd"; then
+    bash -c "$cmd" </dev/tty
+    code=$?
+    if ((code == 0)); then
       DONE[$cmd]=1
     else
-      echo "  ${RED}✗ Failed.${RESET} The rest of this fix was skipped."
+      echo "  ${RED}✗ Failed (exit code $code).${RESET} The rest of this fix was skipped."
       status=failed
       break
     fi
-  done <<<"${F_FIX[$i]}"
+  done
   RESULT+=("$status")
 done
 

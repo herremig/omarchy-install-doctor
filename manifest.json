@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "herremig.install-doctor",
   "name": "Install Doctor",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "author": "herremig",
   "license": "MIT",
   "description": "Checks that installed apps are installed and registered the way Omarchy expects, and shows how to fix anything that isn't.",

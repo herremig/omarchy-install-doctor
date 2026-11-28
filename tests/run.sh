@@ -98,8 +98,15 @@ expect "standard repos only: no third-party repo findings" \
 # FAKE_CONFIRM. Nothing privileged runs.
 
 if command -v script >/dev/null && command -v gum >/dev/null; then
+  # Like pacman, the fake sudo asks [Y/n] on stdin and only proceeds on y or
+  # enter, so a fix loop that feeds commands the wrong input fails here.
   cat >"$TMP/shim/sudo" <<'EOF'
 #!/bin/bash
+if [[ $1 == pacman && $2 == -R* ]]; then
+  read -r -p ":: Do you want to remove these packages? [Y/n] " answer || answer="<eof>"
+  printf 'answer=%s\n' "$answer" >>"$SUDO_LOG"
+  [[ -z $answer || $answer == [yY]* ]] || exit 1
+fi
 printf '%s\n' "$*" >>"$SUDO_LOG"
 EOF
   cat >"$TMP/shim/gum" <<'EOF'
@@ -123,7 +130,7 @@ EOF
     local log=$1; shift
     : >"$TMP/sudo.log"
     SUDO_LOG="$TMP/sudo.log" SHIM_ORPHANS="" INSTALL_DOCTOR_MENU_USER="$TMP/user-menu.jsonc" PATH="$TMP/shim:$PATH" \
-      script -qec "$(printf '%q ' "$DOCTOR" --offline "$@")" /dev/null | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
+      script -qec "$(printf '%q ' "$DOCTOR" --offline "$@")" /dev/null <<<"${TYPED:-}" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
   }
   sh_id="menu-mismatch:bash"
 
@@ -135,8 +142,15 @@ EOF
   if grep -q "About to run" "$TMP/fix-declined.txt" && grep -q "Cancelled. Nothing changed." "$TMP/fix-declined.txt" && [[ ! -s $TMP/sudo.log ]]; then
     ok "--fix shows the plan and runs nothing when declined"; else no "--fix shows the plan and runs nothing when declined"; fi
 
-  FAKE_CONFIRM=yes fixrun "$TMP/fix-ids.txt" --fix-ids "$sh_id,not-a-real:id"
-  if grep -qx "pacman -R bash" "$TMP/sudo.log" && [[ $(wc -l <"$TMP/sudo.log") == 1 ]] \
+  # The user answers "y" at pacman's prompt; the command must get that from the
+  # terminal (regression: it used to read the next fix step instead).
+  TYPED="y" FAKE_CONFIRM=yes fixrun "$TMP/fix-ids.txt" --fix-ids "$sh_id,not-a-real:id"
+  if grep -qx "answer=y" "$TMP/sudo.log"; then
+    ok "fix commands read prompts from the terminal, not from the list of steps"
+  else
+    no "fix commands read prompts from the terminal, not from the list of steps ($(head -1 "$TMP/sudo.log"))"
+  fi
+  if grep -qx "pacman -R bash" "$TMP/sudo.log" && [[ $(grep -vc '^answer=' "$TMP/sudo.log") == 1 ]] \
     && grep -q "Already fixed or no longer found: not-a-real:id" "$TMP/fix-ids.txt" \
     && grep -q "✓ Shell // keep" "$TMP/fix-ids.txt" \
     && ! grep -q "^Errors (" "$TMP/fix-ids.txt"; then
