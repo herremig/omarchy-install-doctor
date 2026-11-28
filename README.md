@@ -5,9 +5,12 @@ installed programs are installed and registered the way Omarchy expects, and
 tells you the exact command to fix anything that isn't.
 
 It adds a stethoscope icon to the bar: red when there are errors, dimmed when
-everything is fine. Click it for the full report, right-click to fix.
+everything is fine. Click it to open the panel: every finding grouped by
+severity, with a checkbox on the ones it can fix. Tick what you want and press
+**Fix selected**. A terminal opens with the exact commands and runs nothing
+until you confirm.
 
-![Install Doctor report in a floating terminal, with the bar icon's tooltip](preview.png)
+![The Install Doctor panel open from the bar, next to the terminal plan that Fix selected opens](preview.png)
 
 ## What it checks
 
@@ -52,30 +55,59 @@ the braces of `~/.config/omarchy/extensions/omarchy-menu.jsonc`:
 ## Usage
 
 ```
-omarchy-install-doctor            # read-only report, grouped by severity
-omarchy-install-doctor --fix      # report, then offer each fix and ask before applying it
-omarchy-install-doctor --json     # machine-readable output (used by the bar widget)
-omarchy-install-doctor --offline  # skip AUR lookups
+omarchy-install-doctor                  # read-only report, one card per finding
+omarchy-install-doctor --fix            # report, then a checklist of fixes to apply
+omarchy-install-doctor --fix-ids <ids>  # apply only these findings (what the panel runs)
+omarchy-install-doctor --json           # machine-readable output (used by the bar widget)
+omarchy-install-doctor --offline        # skip AUR lookups
 ```
 
-The report is **read-only**. `--fix` shows each fix's commands and asks before
-running them (with `gum confirm`). Fixes that need root use `sudo` in your
-terminal, and steps already done by an earlier fix are skipped. Before editing
-`/etc/pacman.conf`, it saves a backup to `/etc/pacman.conf.install-doctor.bak`.
+The report is **read-only**. Each finding is a card colored by severity (red
+for errors, yellow for warnings, blue for info) with what's wrong, why it
+matters, and the exact fix.
 
-## Bar widget
+`--fix` ends with a checklist (`gum choose`) of every fixable finding, all
+ticked to start. Untick with **x**, then press **enter**. Next comes one plan
+with every command that will run, in order, with repeats marked. You confirm
+once (the default is **No**). Each fix then runs, and you get a results card
+and a fresh check showing what's still open.
 
-The widget runs `omarchy-install-doctor --json --offline` at startup and every
-6 hours. In offline mode it only reads local pacman databases and makes no
-network requests. Settings (in the bar's widget settings):
+Fixes that need root use `sudo` in that terminal, so it asks for your password
+there. A step already done by an earlier fix isn't run twice, and if a step
+fails, the rest of that fix is skipped. Before editing `/etc/pacman.conf`, the
+fix saves a backup to `/etc/pacman.conf.install-doctor.bak`.
+
+Each finding has a stable id (for example `menu-mismatch:chatgpt-bin` or
+`third-party-repo:openai-chatgpt`), listed by `--json`. `--fix-ids` takes a
+comma-separated list of them, skips the full report, and goes straight to the
+plan and the confirmation.
+
+## Bar widget and panel
+
+- **Icon:** red when there are errors, dimmed when all is well. The tooltip
+  shows the counts.
+- **Click:** opens the panel. It has a header with error, warning and info
+  counts and when the check last ran, plus a button to check again. Findings
+  are grouped under Errors, Warnings and Info, each with a colored stripe.
+  Click a row to expand its details and fix commands. Click a checkbox to
+  include or leave out that fix. The footer has **Full report** and
+  **Fix N selected**, which opens a terminal running `--fix-ids` with your
+  selection. **Enter** also fixes the selection, and **Esc** closes the panel.
+- **Right-click:** opens the full report in a terminal.
+
+The widget runs `omarchy-install-doctor --json --offline` at startup, every
+6 hours, and each time the panel opens. In offline mode it only reads local
+pacman databases and makes no network requests. Settings (in the bar's widget
+settings):
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `refreshIntervalMin` | `360` | Minutes between checks (15 to 1440) |
 | `hideWhenHealthy` | `false` | Hide the icon when there are no errors or warnings |
 
-After `--fix`, the widget refreshes over IPC:
-`omarchy-shell herremig.install-doctor refresh`.
+After a fix, the widget refreshes over IPC. The panel can also be driven from
+the command line or keybindings:
+`omarchy-shell herremig.install-doctor open|close|toggle|refresh`.
 
 The full report (a click, or the command without `--offline`) also asks the
 AUR, through `yay -Si --aur`, for the details of menu packages that aren't in
@@ -89,7 +121,9 @@ bash tests/run.sh
 
 The tests are read-only. They run the doctor against the local package
 database, using a `pacman` shim to replay specific states: an orphaned app, a
-vendor repo, and a system with nothing wrong.
+vendor repo, and a system with nothing wrong. The fix-flow tests run `--fix`
+and `--fix-ids` in a pseudo-terminal with a fake `sudo` that only records
+commands.
 
 ## Uninstall
 

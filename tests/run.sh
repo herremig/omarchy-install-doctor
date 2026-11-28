@@ -92,6 +92,68 @@ SHIM_ORPHANS="" INSTALL_DOCTOR_PACMAN_CONF="$TMP/pacman.conf" run >"$TMP/repos.j
 expect "standard repos only: no third-party repo findings" \
   '[.findings[] | select(.check=="third-party-repo")] | length == 0' "$TMP/repos.json"
 
+# --- Fix flow ---------------------------------------------------------------
+# Runs --fix / --fix-ids in a pseudo-terminal with a fake sudo that only
+# records commands, and a fake gum whose answers come from FAKE_CHOOSE and
+# FAKE_CONFIRM. Nothing privileged runs.
+
+if command -v script >/dev/null && command -v gum >/dev/null; then
+  cat >"$TMP/shim/sudo" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" >>"$SUDO_LOG"
+EOF
+  cat >"$TMP/shim/gum" <<'EOF'
+#!/bin/bash
+case $1 in
+  choose)
+    # Return the value (after the | delimiter) of the options listed in FAKE_CHOOSE (1-based).
+    shift; opts=(); for a in "$@"; do [[ $a == -* ]] || opts+=("$a"); done
+    for n in $FAKE_CHOOSE; do echo "${opts[$((n - 1))]##*|}"; done ;;
+  confirm) [[ $FAKE_CONFIRM == yes ]] ;;
+  *) exec /usr/bin/gum "$@" ;;
+esac
+EOF
+  cat >"$TMP/shim/omarchy-shell" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+  chmod +x "$TMP/shim/sudo" "$TMP/shim/gum" "$TMP/shim/omarchy-shell"
+
+  fixrun() { # fixrun <log> <doctor args...>
+    local log=$1; shift
+    : >"$TMP/sudo.log"
+    SUDO_LOG="$TMP/sudo.log" SHIM_ORPHANS="" INSTALL_DOCTOR_MENU_USER="$TMP/user-menu.jsonc" PATH="$TMP/shim:$PATH" \
+      script -qec "$(printf '%q ' "$DOCTOR" --offline "$@")" /dev/null | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
+  }
+  sh_id="menu-mismatch:bash"
+
+  FAKE_CHOOSE="" FAKE_CONFIRM=yes fixrun "$TMP/fix-none.txt" --fix
+  if grep -q "No fixes selected" "$TMP/fix-none.txt" && [[ ! -s $TMP/sudo.log ]]; then
+    ok "--fix with nothing ticked runs nothing"; else no "--fix with nothing ticked runs nothing"; fi
+
+  FAKE_CHOOSE="1 2 3 4 5 6 7 8 9" FAKE_CONFIRM=no fixrun "$TMP/fix-declined.txt" --fix
+  if grep -q "About to run" "$TMP/fix-declined.txt" && grep -q "Cancelled. Nothing changed." "$TMP/fix-declined.txt" && [[ ! -s $TMP/sudo.log ]]; then
+    ok "--fix shows the plan and runs nothing when declined"; else no "--fix shows the plan and runs nothing when declined"; fi
+
+  FAKE_CONFIRM=yes fixrun "$TMP/fix-ids.txt" --fix-ids "$sh_id,not-a-real:id"
+  if grep -qx "pacman -R bash" "$TMP/sudo.log" && [[ $(wc -l <"$TMP/sudo.log") == 1 ]] \
+    && grep -q "Already fixed or no longer found: not-a-real:id" "$TMP/fix-ids.txt" \
+    && grep -q "✓ Shell // keep" "$TMP/fix-ids.txt" \
+    && ! grep -q "^Errors (" "$TMP/fix-ids.txt"; then
+    ok "--fix-ids runs only the chosen fix, reports unknown ids, skips the full report"
+  else
+    no "--fix-ids runs only the chosen fix, reports unknown ids, skips the full report"
+  fi
+
+  if "$DOCTOR" --fix-ids 'x;rm -rf ~' >/dev/null 2>&1; then
+    no "--fix-ids rejects ids with shell characters"; else ok "--fix-ids rejects ids with shell characters"; fi
+else
+  skipped "fix flow (needs script and gum)"
+fi
+
+expect "every finding has a stable id, label and fixable flag" \
+  '[.findings[] | (.id|test("^[a-z-]+:[A-Za-z0-9._+@-]+$")) and (.label|length>0) and (.fixable|type=="boolean")] | all' "$TMP/jsonc.json"
+
 # --- Machine-specific cases ------------------------------------------------
 
 if pacman -Q chatgpt-bin &>/dev/null && [[ -f /etc/pacman.d/openai-chatgpt.conf ]]; then
